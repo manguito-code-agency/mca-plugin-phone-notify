@@ -1,0 +1,65 @@
+{
+  "schema": 1,
+  "name": "phone-notify",
+  "version": "0.1.0",
+  "description": "Pings your phone when an agent needs you, through ntfy, a webhook or a connected Android phone",
+  "license": "MIT",
+  "minKit": "0.3.1",
+  "harnesses": ["claude", "antigravity"],
+  "recommend": { "never": true },
+  "requires": [
+    {
+      "kind": "config",
+      "key": "transport",
+      "type": "choice",
+      "choices": ["ntfy", "webhook", "adb"],
+      "prompt": "How should pings reach you?"
+    },
+    {
+      "kind": "config",
+      "key": "server",
+      "type": "url",
+      "secure": true,
+      "prompt": "ntfy server only, without the topic (https://ntfy.sh or your own; http only on a private network)",
+      "when": { "config": "transport", "is": "ntfy" }
+    },
+    {
+      "kind": "config",
+      "key": "topic",
+      "type": "slug",
+      "max": 64,
+      "prompt": "ntfy topic (anyone who knows it can read your pings: use a long random one)",
+      "when": { "config": "transport", "is": "ntfy" }
+    },
+    {
+      "kind": "config",
+      "key": "url",
+      "type": "url",
+      "secure": true,
+      "prompt": "Webhook address that accepts a JSON POST (https; http only on a private network)",
+      "when": { "config": "transport", "is": "webhook" }
+    },
+    {
+      "kind": "tool",
+      "name": "adb",
+      "versionArg": "--version",
+      "min": "1.0",
+      "when": { "config": "transport", "is": "adb" },
+      "help": {
+        "darwin": {
+          "link": "https://developer.android.com/tools/releases/platform-tools",
+          "command": "brew install --cask android-platform-tools"
+        },
+        "any": {
+          "link": "https://developer.android.com/tools/releases/platform-tools"
+        }
+      }
+    }
+  ],
+  "contributes": {
+    "commands": { "setup": "bin/setup.mjs", "test": "bin/check.mjs" }
+  },
+  "provides": {
+    "notify": { "script": "bin/provide.mjs", "jobs": ["send"] }
+  }
+}
