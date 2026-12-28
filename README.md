@@ -1,3 +1,8 @@
+<picture>
+  <source media="(max-width: 767px)" srcset="docs/banner-phone.webp">
+  <img src="docs/banner.webp" width="100%" alt="mca-plugin-phone-notify. Pings your phone when an agent needs you.">
+</picture>
+
 # phone-notify
 
 A plugin for `manguito-code-agency` (mca) that sends a ping to your phone when an agent needs you.
