@@ -51,10 +51,10 @@ for (const [name, answers] of stops) {
     const box = sandbox(t, settings);
     const fake = fakeRequest();
     const deps = fakeDeps(box.env, { request: fake.request, answers });
-    assert.equal(await setup([], deps), 1);
+    assert.equal(await setup(["--token"], deps), 1);
     assert.deepEqual(box.stored(), settings);
     assert.equal(fake.calls.length, 0);
-    assert.equal(deps.lines.at(-1), "stopped; nothing changed");
+    assert.equal(deps.lines.at(-1), "phone-notify: stopped; nothing changed");
   });
 }
 
@@ -70,7 +70,13 @@ test("a settings folder that cannot be written gives one line", async (t) => {
   assert.match(deps.lines.at(-1), /cannot be written/);
 });
 
-for (const [name, command] of Object.entries({ setup, check })) {
+const crashed = "something went wrong; run test to check the settings";
+const crashes = [
+  ["setup", setup, `phone-notify: ${crashed}`],
+  ["check", check, crashed],
+];
+
+for (const [name, command, line] of crashes) {
   test(`${name} turns an unexpected error into one line`, async (t) => {
     const box = sandbox(t, ntfy);
     const out = [];
@@ -80,10 +86,7 @@ for (const [name, command] of Object.entries({ setup, check })) {
       },
     });
     assert.equal(await command([], deps), 1);
-    assert.equal(
-      out.at(-1),
-      "something went wrong; run test to check the settings",
-    );
+    assert.equal(out.at(-1), line);
   });
 }
 

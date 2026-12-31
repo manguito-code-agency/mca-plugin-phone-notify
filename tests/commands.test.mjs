@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { mkdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { check, provide, setup } from "../lib/commands.mjs";
 import { GATE_OFF } from "../lib/gate.mjs";
-import { createAsk } from "../lib/terminal.mjs";
+import { AGENT_MARKERS, createAsk, isPerson } from "../lib/terminal.mjs";
 import { root } from "./helpers/genericity-patterns.mjs";
 import {
   devices,
@@ -148,11 +149,11 @@ for (const [name, args, settings, behaviour, code, calls] of checks) {
 }
 
 const setups = [
-  ["keeps everything on Enter", ["", ""], {}, undefined, 0],
+  ["pings on Enter and keeps everything", ["", ""], {}, undefined, 1],
   ["stores a token", ["tk_value", "n"], {}, "tk_value", 0],
   ["stores a token and pings on yes", ["tk_value", "y"], {}, "tk_value", 1],
   ["removes a token", ["-", "no"], { token: "tk_value" }, undefined, 0],
-  ["refuses a token with spaces", ["two words", ""], {}, undefined, 0],
+  ["refuses a token with spaces", ["two words", "n"], {}, undefined, 0],
 ];
 
 for (const [name, answers, before, token, pings] of setups) {
@@ -160,7 +161,7 @@ for (const [name, answers, before, token, pings] of setups) {
     const box = sandbox(t, { ...ntfy, ...before, keep: "me" });
     const fake = fakeRequest();
     const deps = fakeDeps(box.env, { request: fake.request, answers });
-    assert.equal(await setup([], deps), 0);
+    assert.equal(await setup(["--token"], deps), 0);
     const stored = box.stored();
     assert.equal(stored.token, token);
     assert.equal(stored.keep, "me");
@@ -170,13 +171,186 @@ for (const [name, answers, before, token, pings] of setups) {
       assert.equal(stored.tokenFor, "https://ntfy.example.com");
       assert.equal(statSync(box.config).mode & 0o777, 0o600);
     }
-    if (pings) {
+    if (pings && token) {
       const { headers } = fake.calls[0].options;
       assert.equal(headers.authorization, "Bearer tk_value");
     }
-    noSecrets(deps.lines);
+    noSecrets(deps.lines.filter((line) => !line.includes(ntfy.topic)));
   });
 }
+
+const publicNtfy = { ...ntfy, server: "https://ntfy.sh" };
+const savedToken = { ...ntfy, token: "tk_value", tokenFor: ntfy.server };
+const tokenAsks = [
+  ["the public server", publicNtfy, [], false],
+  ["the public server with --token", publicNtfy, ["--token"], true],
+  ["your own server", ntfy, [], true],
+  ["your own server with a saved token", savedToken, [], false],
+  ["a webhook with --token", webhook, ["--token"], false],
+];
+
+for (const [name, settings, args, asked] of tokenAsks) {
+  test(`setup on ${name} ${asked ? "asks" : "does not ask"} for a token`, async (t) => {
+    const box = sandbox(t, settings);
+    const deps = fakeDeps(box.env, { answers: asked ? ["", "n"] : ["n"] });
+    assert.equal(await setup(args, deps), 0);
+    assert.equal(deps.questions.filter(({ secret }) => secret).length, +asked);
+    assert.equal(deps.questions.length, asked ? 2 : 1);
+    assert.deepEqual(box.stored(), settings);
+  });
+}
+
+const guides = [
+  ["for ntfy", publicNtfy, [/Type this topic: secret-topic-42$/m]],
+  ["with your own server", ntfy, [/Use another server.*\*{4}\.example\.com/]],
+  ["for a webhook", webhook, [/your webhook \(https:\/\/\*{4}\./]],
+  ["for adb", { transport: "adb" }, [/USB debugging/]],
+];
+
+for (const [name, settings, expected] of guides) {
+  test(`setup explains the phone steps ${name}`, async (t) => {
+    const box = sandbox(t, settings);
+    const deps = fakeDeps(box.env, { answers: ["n", "n"] });
+    assert.equal(await setup([], deps), 0);
+    const said = deps.lines.join("\n");
+    for (const pattern of expected) assert.match(said, pattern);
+    assert.equal(said.includes(ntfy.topic), "topic" in settings);
+    assert.match(said, /no test ping sent/);
+    assert.doesNotMatch(said, /T000|ntfy\.example\.com|secret-part/);
+  });
+}
+
+const hint = /to type a new access token, run in your own terminal: .*--token/;
+const answering = (...statuses) => {
+  const sent = [];
+  const request = async (url, options) => {
+    sent.push(options.headers.authorization);
+    return { status: statuses[sent.length - 1] };
+  };
+  return { request, sent };
+};
+const old = "Bearer tk_value";
+const fresh = "Bearer tk_fresh";
+const retries = [
+  ["a new token", 401, ["tk_fresh", 200], 0, "tk_fresh", [old, fresh]],
+  ["Enter", 403, [""], 1, "tk_value", [old]],
+  ["Ctrl-C", 401, [null], 1, "tk_value", [old]],
+  ["a bad token", 401, ["two words"], 1, "tk_value", [old]],
+  ["-", 401, ["-", 200], 0, undefined, [old, undefined]],
+  ["another bad one", 401, ["tk_fresh", 401], 1, "tk_fresh", [old, fresh]],
+];
+
+for (const [name, status, [typed, next], code, token, sent] of retries) {
+  test(`setup after a refused sign-in takes ${name}`, async (t) => {
+    const box = sandbox(t, savedToken);
+    const fake = answering(status, next);
+    const deps = fakeDeps(box.env, {
+      request: fake.request,
+      answers: ["y", typed],
+    });
+    assert.equal(await setup([], deps), code);
+    assert.deepEqual(
+      deps.questions.map(({ secret }) => secret),
+      [undefined, true],
+    );
+    assert.deepEqual(fake.sent, sent);
+    assert.equal(box.stored().token, token);
+    const said = deps.lines.join("\n");
+    assert.equal(hint.test(said), code === 1);
+    assert.doesNotMatch(said, /tk_value|tk_fresh|two words/);
+  });
+}
+
+const refusals = [
+  ["test --send", check, ["--send"], ntfy, true],
+  ["send", provide, ["send", "m"], ntfy, true],
+  ["test --send to a webhook", check, ["--send"], webhook, false],
+  ["send to a webhook", provide, ["send", "m"], webhook, false],
+];
+
+for (const [name, command, args, settings, named] of refusals) {
+  test(`${name} with a refused sign-in asks nothing`, async (t) => {
+    const box = sandbox(t, settings);
+    const fake = fakeRequest({ status: 401 });
+    const deps = fakeDeps(box.env, { request: fake.request });
+    assert.equal(await command(args, deps), 1);
+    assert.equal(deps.questions.length, 0);
+    assert.equal(hint.test(deps.lines.join("\n")), named);
+  });
+}
+
+const terminals = [
+  ["a person's terminal", {}, true, true, true],
+  ["input from a pipe", {}, false, true, false],
+  ["output into a file", {}, true, undefined, false],
+  ...AGENT_MARKERS.map((name) => [name, { [name]: "1" }, true, true, false]),
+];
+
+for (const [name, env, input, output, person] of terminals) {
+  test(`${name} ${person ? "is" : "is not"} a person`, () => {
+    const streams = { stdin: { isTTY: input }, stdout: { isTTY: output } };
+    assert.equal(isPerson({ env, ...streams }), person);
+  });
+}
+
+const early = [
+  ["an unknown argument", ["--now"], ntfy, {}],
+  ["no settings", [], undefined, {}],
+  ["bad settings", [], { transport: "ntfy" }, {}],
+  ["no person", [], ntfy, { interactive: false }],
+  ["a crash", [], ntfy, { ask: async () => Promise.reject(new Error("x")) }],
+];
+
+for (const [name, between, answer] of [
+  ["an Enter", "\n", "b"],
+  ["Ctrl-C", "\u0003", null],
+]) {
+  test(`${name} between two questions is not an answer to the second`, async () => {
+    const { input, output, asked } = terminal();
+    const ask = createAsk(input, output);
+    const first = ask("One: ");
+    await asked("One: ");
+    input.write("a\n");
+    assert.equal(await first, "a");
+    input.write(between);
+    const second = ask("Two: ");
+    if (answer !== null) {
+      await asked("Two: ");
+      input.write(`${answer}\n`);
+    }
+    assert.equal(await second, answer);
+  });
+}
+
+for (const [name, args, settings, extra] of early) {
+  test(`setup with ${name} names the plugin on its last line`, async (t) => {
+    const box = sandbox(t, settings);
+    const deps = fakeDeps(box.env, extra);
+    await setup(args, deps);
+    assert.match(deps.lines.at(-1), /^phone-notify: /);
+  });
+}
+
+test("setup refuses an unknown argument and asks nothing", async (t) => {
+  const box = sandbox(t, ntfy);
+  const deps = fakeDeps(box.env);
+  assert.equal(await setup(["--now"], deps), 2);
+  assert.equal(deps.questions.length, 0);
+});
+
+test("a second setup changes nothing", async (t) => {
+  const box = sandbox(t, publicNtfy);
+  const fake = fakeRequest();
+  for (const answer of ["", ""]) {
+    const deps = fakeDeps(box.env, {
+      request: fake.request,
+      answers: [answer],
+    });
+    assert.equal(await setup([], deps), 0);
+  }
+  assert.deepEqual(box.stored(), publicNtfy);
+  assert.equal(fake.calls.length, 2);
+});
 
 test("setup asks no token for a webhook and pings only on yes", async (t) => {
   const box = sandbox(t, webhook);
@@ -195,9 +369,21 @@ test("setup without a terminal asks nothing and sends nothing", async (t) => {
   assert.equal(deps.questions.length + fake.calls.length, 0);
 });
 
-test("Ctrl-C at a real prompt answers nothing", async () => {
+function terminal() {
   const input = new PassThrough();
-  const answer = createAsk(input, new PassThrough())("Value: ");
+  const output = new PassThrough();
+  let shown = "";
+  output.on("data", (chunk) => (shown += chunk));
+  const asked = async (question) => {
+    while (!shown.includes(question)) await once(output, "data");
+  };
+  return { input, output, asked, shown: () => shown };
+}
+
+test("Ctrl-C at a real prompt answers nothing", async () => {
+  const { input, output, asked } = terminal();
+  const answer = createAsk(input, output)("Value: ");
+  await asked("Value: ");
   input.write("half\u0003");
   assert.equal(await answer, null);
 });
@@ -219,15 +405,33 @@ const typed = [
 
 for (const [secret, echoed] of typed) {
   test(`a ${secret ? "secret" : "plain"} answer is ${echoed ? "" : "not "}shown`, async () => {
-    const input = new PassThrough();
-    const output = new PassThrough();
-    let shown = "";
-    output.on("data", (chunk) => (shown += chunk));
+    const { input, output, asked, shown } = terminal();
     const answer = createAsk(input, output)("Value: ", { secret });
+    await asked("Value: ");
     input.write("tk_value\n");
     assert.equal(await answer, "tk_value");
-    assert.match(shown, /Value: /);
-    assert.equal(shown.includes("tk_value"), echoed);
+    assert.equal(shown().includes("tk_value"), echoed);
+  });
+}
+
+const enters = [
+  ["alone sends no ping", (input) => input.end(), 1, 0],
+  ["then a later one sends it", (input) => input.write("\n"), 0, 1],
+];
+
+for (const [name, after, code, pings] of enters) {
+  test(`an early Enter ${name}`, async (t) => {
+    const box = sandbox(t, webhook);
+    const fake = fakeRequest();
+    const { input, output, asked } = terminal();
+    input.write("\n");
+    const ask = createAsk(input, output);
+    const deps = fakeDeps(box.env, { request: fake.request, ask });
+    const running = setup([], deps);
+    await asked("Send a test ping now?");
+    after(input);
+    assert.equal(await running, code);
+    assert.equal(fake.calls.length, pings);
   });
 }
 
