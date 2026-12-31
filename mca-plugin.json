@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "phone-notify",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Pings your phone when an agent needs you, through ntfy, a webhook or a connected Android phone",
   "license": "MIT",
   "minKit": "0.3.8",
